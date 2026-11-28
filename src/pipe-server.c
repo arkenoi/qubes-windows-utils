@@ -1644,8 +1644,9 @@ DWORD QpsGetClientToken(
 // not measured, for an elevated token or a filtered one. MEASURED on win11-fixa (4.3.47.1579, fix A without fix B),
 // 2026-11-28: \\.\pipe\qubesdb.sock and \\.\pipe\qrexec_trigger are both owned by S-1-5-32-544, read as SYSTEM, as
 // the console user and as a standard user, so both servers pass. GENERIC_READ (a client) and PIPE_ACCESS_OUTBOUND (the
-// server's own handle, QpsMainLoopEx) carry READ_CONTROL, which reading the owner needs (GetSecurityInfo). One error
-// line on a refusal, with the owner and what is refused.
+// server's own handle, QpsMainLoopEx) carry READ_CONTROL, which reading the owner needs (GetSecurityInfo). A refusal
+// is one error line that names the pipe and ends in Refused: with the owner when it is neither LocalSystem nor
+// Administrators, with the error when the owner cannot be read.
 static DWORD QpsServerIsTrusted(
     IN  HANDLE Pipe,
     IN  PWCHAR PipeName,
@@ -1659,7 +1660,10 @@ static DWORD QpsServerIsTrusted(
 
     status = GetSecurityInfo(Pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &descriptor);
     if (status != ERROR_SUCCESS)
-        return win_perror2(status, "reading the owner of the pipe");
+    {
+        LogError("reading the owner of pipe %s failed with error 0x%x: %s", PipeName, status, Refused);
+        return status;
+    }
     if (owner && (IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid)))
         status = ERROR_SUCCESS;
     else
