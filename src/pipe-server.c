@@ -1675,11 +1675,10 @@ static DWORD QpsServerIsTrusted(
 // are skipped; an allow ACE of another layout (object, callback object) is judged by its mask alone, as if its SID were
 // foreign. SE_DACL_PROTECTED is not required: it changes no access on a pipe. Read with GetSecurityInfo on the caller's
 // own handle - FILE_GENERIC_READ and FILE_GENERIC_WRITE each include "read the pipe's DACL" (Named Pipe Security and
-// Access Rights). Passes, as written: fix B's main-pipe DACL (SYSTEM FA, Everyone FR) - as stored on a guest, NOT YET
-// READ. The default DACL the qubesdb daemon gets is described as "full control to the LocalSystem account,
-// administrators, and the creator owner ... read access to members of the Everyone group and the anonymous account"
-// (same page), which would pass if "the creator owner" resolves to SYSTEM or Administrators - UNMEASURED, and the
-// reason QpsConnect applies this to the trigger pipe only. Fails: exec.c's DACL of an agent before fix B (Everyone
+// Access Rights). Passes, MEASURED as stored on win11-fixb (package 4.3.47+agent.e8ed4f61a330, winutils 880cd16,
+// 2026-11-28, read as SYSTEM): fix B's main pipe, O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;WD); and the qubesdb daemon's,
+// O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BA)(A;;FR;;;WD)(A;;FR;;;AN) - the default DACL, with Administrators
+// listed twice. That one reading of qubesdb.sock does not extend QpsConnect's check to it. Fails: exec.c's DACL of an agent before fix B (Everyone
 // FILE_CREATE_PIPE_INSTANCE). A failure is one error line with the SDDL that was read, ending in Refused.
 static DWORD QpsPipeDaclAdminOnly(
     IN  HANDLE Pipe,
@@ -1808,8 +1807,8 @@ DWORD QpsConnect(
     // And, for the qrexec agent's trigger pipe ONLY, only from a pipe to which no other process can add an instance (fix
     // B, audit of 0f20481, F3): after the agent refuses a leftover of an agent before fix B (QpsMainLoopEx), the
     // listening instance on that name is whoever added one under exec.c's old DACL. Scoped to that one name: QpsConnect
-    // is also every qubesdb reader's connect, and qubesdb.sock's DACL - the default one, never exec.c's - has not been
-    // read on a guest; only its owner was measured (S-1-5-32-544, 4.3.47.1579).
+    // is also every qubesdb reader's connect, and qubesdb.sock's DACL is the default one, never exec.c's. It was read
+    // once on a guest and passes (QpsPipeDaclAdminOnly's comment); its owner is S-1-5-32-544 (4.3.47.1579).
     status = QpsServerIsTrusted(*ReadPipe, PipeName, L"not connected");
     if (status == ERROR_SUCCESS && _wcsicmp(PipeName, L"\\\\.\\pipe\\qrexec_trigger") == 0)
         status = QpsPipeDaclAdminOnly(*ReadPipe, PipeName, L"not connected");
