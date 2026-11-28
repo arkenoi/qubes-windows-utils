@@ -1254,9 +1254,9 @@ DWORD QpsMainLoop(
 // loop runs, the name always has an instance: the loop creates the next one before it hands a
 // connected one to its handshake (PIPEZEROINSTANCE). (AUDIT-qrexec #16/#6: the qrexec agent opens its
 // trigger pipe after the hello, then starts advertise-tools, whose qrexec-client-vm opens that pipe.)
-// The loop returns only when it cannot create an instance; a client whose handshake cannot be started
-// is dropped alone (QpsStartHandshake). If the loop returns before the first instance exists, the
-// event is not set; the caller's wait also watches the thread running the loop.
+// The loop returns only when it cannot create an instance, or refuses the first one it creates (below); a client
+// whose handshake cannot be started is dropped alone (QpsStartHandshake). If the loop returns before the first
+// instance exists, the event is not set; the caller's wait also watches the thread running the loop.
 DWORD QpsMainLoopEx(
     PIPE_SERVER Server,
     HANDLE ListeningEvent OPTIONAL
@@ -1289,10 +1289,12 @@ DWORD QpsMainLoopEx(
     // ERROR_PIPE_BUSY, so a client waits there, as before.
     //
     // A SERVER WITH A MAIN-PIPE DESCRIPTOR OF ITS OWN (QpsCreate, fix B steps 1 and 5: the qrexec agent) SERVES ONLY A
-    // PIPE THAT CARRIES THAT DESCRIPTOR'S DACL. Its first create asks FILE_FLAG_FIRST_PIPE_INSTANCE. If that succeeds the
+    // PIPE THAT PASSES THE TWO TESTS ITS CLIENTS APPLY AT CONNECT (QpsConnect, on the trigger pipe): its owner is
+    // S-1-5-18 or S-1-5-32-544 (QpsServerIsTrusted), and its DACL lets no one else add an instance or change who may
+    // (QpsPipeDaclAdminOnly). Its first create asks FILE_FLAG_FIRST_PIPE_INSTANCE. If that succeeds the
     // pipe is new, and "If a new named pipe is being created, the access control list (ACL) from the security attributes
-    // parameter defines the discretionary access control for the named pipe" (CreateNamedPipe). Its DACL is still read
-    // back once against the property below (QpsPipeDaclAdminOnly), because every client tests it at connect.
+    // parameter defines the discretionary access control for the named pipe" (CreateNamedPipe). Its owner and DACL are
+    // still read back once, by both tests.
     // If it fails with ERROR_ACCESS_DENIED the name exists - a leftover whose last handle another process still holds:
     // "The pipe exists as long as a server or client process has an open handle to the pipe" (DisconnectNamedPipe).
     // The server then joins it without the flag (refusing at once is what the Opus audit of bc7c7df refuted, Finding 1:
@@ -1368,17 +1370,22 @@ DWORD QpsMainLoopEx(
         }
         else if (checkOwner)
         {
-            // A NEW PIPE IS READ BACK TOO (audit of 880cd16, A2). Every client tests this DACL at connect
-            // (QpsConnect); if what the pipe stores ever differs from the descriptor (an inherited or added ACE),
-            // the failure is here, once, loudly - not "created new" followed by every call refused.
-            status = QpsPipeDaclAdminOnly(writePipe, Server->PipeName,
-                                          L"not served: the new pipe does not store this server's descriptor's DACL");
+            // A NEW PIPE IS READ BACK TOO (audit of 880cd16, A2; audit of ec0d163, finding 3), by both tests the
+            // trigger pipe's clients apply at connect (QpsConnect): its owner (QpsServerIsTrusted) and its DACL
+            // (QpsPipeDaclAdminOnly). Each tests a property, not equality with this server's descriptor: a stored DACL
+            // that differs from it passes if it lets no one else add an instance or change who may. A pipe that fails
+            // either is refused here, once, loudly - not "created new" followed by every call refused.
+            status = QpsServerIsTrusted(writePipe, Server->PipeName,
+                                        L"not served: a new pipe is served only if its owner and DACL pass");
+            if (status == ERROR_SUCCESS)
+                status = QpsPipeDaclAdminOnly(writePipe, Server->PipeName,
+                                              L"not served: a new pipe is served only if its owner and DACL pass");
             if (status != ERROR_SUCCESS)
             {
                 CloseHandle(writePipe);
                 return status;
             }
-            LogInfo("pipe %s created new, with this server's own descriptor", Server->PipeName);
+            LogInfo("pipe %s created new: its owner and DACL pass", Server->PipeName);
         }
         // One of the two lines above, or the refusal's error line, tells which way the first pass went.
         checkOwner = FALSE;
