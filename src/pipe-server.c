@@ -117,7 +117,7 @@ static DWORD QpsServerIsTrusted(
     );
 
 // No ACE of the pipe behind Pipe lets a SID other than LocalSystem or Administrators add an instance or change the
-// DACL or owner; otherwise one error line, with the SDDL read, ending in Refused.
+// DACL or owner; otherwise one error line naming the pipe and ending in Refused, with the SDDL read if the DACL fails.
 static DWORD QpsPipeDaclAdminOnly(
     IN  HANDLE Pipe,
     IN  PWCHAR PipeName,
@@ -1687,7 +1687,8 @@ static DWORD QpsServerIsTrusted(
 // 2026-11-28, read as SYSTEM): fix B's main pipe, O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;WD); and the qubesdb daemon's,
 // O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BA)(A;;FR;;;WD)(A;;FR;;;AN) - the default DACL, with Administrators
 // listed twice. That one reading of qubesdb.sock does not extend QpsConnect's check to it. Fails: exec.c's DACL of an agent before fix B (Everyone
-// FILE_CREATE_PIPE_INSTANCE). A failure is one error line with the SDDL that was read, ending in Refused.
+// FILE_CREATE_PIPE_INSTANCE). A failure is one error line that names the pipe and ends in Refused: with the SDDL that
+// was read when the DACL fails, with the error when the DACL or an ACE of it cannot be read.
 static DWORD QpsPipeDaclAdminOnly(
     IN  HANDLE Pipe,
     IN  PWCHAR PipeName,
@@ -1706,16 +1707,20 @@ static DWORD QpsPipeDaclAdminOnly(
     status = GetSecurityInfo(Pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                              NULL, NULL, &dacl, NULL, &descriptor);
     if (status != ERROR_SUCCESS)
-        return win_perror2(status, "reading the DACL of the pipe");
+    {
+        LogError("reading the DACL of pipe %s failed with error 0x%x: %s", PipeName, status, Refused);
+        return status;
+    }
     if (!dacl)
         widened = TRUE;
     for (i = 0; !widened && i < dacl->AceCount; i++)
     {
         if (!GetAce(dacl, i, (LPVOID *)&header))
         {
-            // win_perror returns GetLastError(): a failure that left it 0 would pass the pipe with this ACE and the
-            // ones after it unread.
-            status = win_perror("reading an ACE of the pipe's DACL");
+            // A failure that left the last error 0 would otherwise pass the pipe with this ACE and the ones after it
+            // unread.
+            status = GetLastError();
+            LogError("reading an ACE of the DACL of pipe %s failed with error 0x%x: %s", PipeName, status, Refused);
             if (status == ERROR_SUCCESS)
                 status = ERROR_INVALID_ACL;
             break;
