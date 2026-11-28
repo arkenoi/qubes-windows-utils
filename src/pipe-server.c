@@ -1671,9 +1671,10 @@ static DWORD QpsServerIsTrusted(
 // NO ONE BUT LOCALSYSTEM OR ADMINISTRATORS MAY ADD AN INSTANCE TO THIS PIPE, OR CHANGE WHO MAY (fix B, audit of 0f20481,
 // F2 and F3). The property, not a byte comparison: no ACE that grants access gives FILE_CREATE_PIPE_INSTANCE, WRITE_DAC
 // or WRITE_OWNER - or GENERIC_WRITE or GENERIC_ALL, which include them - to a SID other than S-1-5-18 or S-1-5-32-544.
-// A NULL DACL grants everything to everyone and fails. Deny ACEs and inherit-only ACEs grant nothing on the pipe and
-// are skipped; an allow ACE of another layout (object, callback object) is judged by its mask alone, as if its SID were
-// foreign. SE_DACL_PROTECTED is not required: it changes no access on a pipe. Read with GetSecurityInfo on the caller's
+// A NULL DACL grants everything to everyone and fails, and so does an ACE that cannot be read, whatever GetLastError
+// says then. Deny ACEs and inherit-only ACEs grant nothing on the pipe and are skipped; an allow ACE of another layout
+// (object, callback object) is judged by its mask alone, as if its SID were foreign. SE_DACL_PROTECTED is not required:
+// it changes no access on a pipe. Read with GetSecurityInfo on the caller's
 // own handle - FILE_GENERIC_READ and FILE_GENERIC_WRITE each include "read the pipe's DACL" (Named Pipe Security and
 // Access Rights). Passes, MEASURED as stored on win11-fixb (package 4.3.47+agent.e8ed4f61a330, winutils 880cd16,
 // 2026-11-28, read as SYSTEM): fix B's main pipe, O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;WD); and the qubesdb daemon's,
@@ -1705,7 +1706,11 @@ static DWORD QpsPipeDaclAdminOnly(
     {
         if (!GetAce(dacl, i, (LPVOID *)&header))
         {
+            // win_perror returns GetLastError(): a failure that left it 0 would pass the pipe with this ACE and the
+            // ones after it unread.
             status = win_perror("reading an ACE of the pipe's DACL");
+            if (status == ERROR_SUCCESS)
+                status = ERROR_INVALID_ACL;
             break;
         }
         if (header->AceFlags & INHERIT_ONLY_ACE)
