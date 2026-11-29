@@ -272,11 +272,9 @@ void QpsDestroy(
     // (The ZeroMemory this replaces took sizeof(PIPE_SERVER) - the size of the POINTER, 8 bytes -
     // not sizeof(struct _PIPE_SERVER). It cleared the head of PipeName and nothing else, which is
     // its own small sign that this teardown had never been exercised under a live client.)
-    // NO LOCK IS TAKEN TO SET THIS FLAG, deliberately. Two TerminateThread calls can orphan
-    // &Server->Lock while this function runs - the one in QpsDisconnectClientInternal above
-    // ("reader thread didn't terminate in time, killing it"), whose own comment already says it
-    // "may leak memory or do other nasty things", and the caller's own TerminateThread on the
-    // accept thread after its 1000 ms wait. A lock taken here would then wait for ever, and a
+    // NO LOCK IS TAKEN TO SET THIS FLAG, deliberately. A TerminateThread call can orphan
+    // &Server->Lock while this function runs - the caller's own on the accept thread after its
+    // 1000 ms wait. A lock taken here would then wait for ever, and a
     // destroy that hangs at service stop is worse than the crash this patch removes. An
     // InterlockedExchange publishes the flag with a full barrier and cannot block; readers take it
     // with a single load and need nothing more.
@@ -840,12 +838,24 @@ static DWORD QpsConnectClient(
     // diagnose than a crash, and the one new failure mode this ordering introduces. Near-impossible
     // (the handles are ours, created moments ago), so it is reported at ERROR and the client is
     // disconnected through the normal path rather than left half-alive.
-    if (ResumeThread(client->ReaderThread) == (DWORD)-1 ||
+    BOOL readerResumed = ResumeThread(client->ReaderThread) != (DWORD)-1;
+    if (!readerResumed ||
         ResumeThread(client->WriterThread) == (DWORD)-1)
     {
         win_perror("ResumeThread");
         LogError("[%lld] worker threads could not be resumed; disconnecting", ClientId);
-        QpsDisconnectClientInternal(Server, ClientId, FALSE, FALSE);
+        // The disconnect waits for a worker until it has ENDED, and a suspended one never does. So
+        // a worker that never ran is ended here - the writer in both cases, since it is resumed
+        // second - where TerminateThread is safe for the reason given at fail: below, with the
+        // parameter it would have freed itself, and the disconnect is told it is gone.
+        TerminateThread(client->WriterThread, 0);
+        free(writerParam);
+        if (!readerResumed)
+        {
+            TerminateThread(client->ReaderThread, 0);
+            free(readerParam);
+        }
+        QpsDisconnectClientInternal(Server, ClientId, TRUE, !readerResumed);
         // The host is never told about this client, so its reference is given back here. It kept
         // the client valid through the disconnect above, whose own lookup gives back its own.
         if (connectCallback)
@@ -966,19 +976,28 @@ static void QpsDisconnectClientInternal(
         if (WaitForSingleObject(client->WriterThread, Server->WriteTimeout) != WAIT_OBJECT_0)
         {
             LogWarning("[%lld] writer thread didn't terminate in time, canceling write", ClientId);
-            // The write belongs to the writer thread, so it is cancelled by handle and not by calling
-            // thread: CancelIo cancels only the caller's own I/O, which here is none (AUDIT-qrexec #11).
-            // Nothing to cancel is not an error: the writer is between two writes.
-            if (!CancelIoEx(client->WritePipe, NULL) && GetLastError() != ERROR_NOT_FOUND) // this will abort a blocking operation
-                win_perror("CancelIo(write)");
-        }
+            // The writer is waited for until it ends, never killed: a thread killed at an arbitrary
+            // point can leave the heap, client or server lock held for the life of the process. It
+            // always ends - Disconnecting is set above, the writer tests it before every write, and
+            // a write it starts after one cancel is cancelled by the next pass.
+            ULONGLONG cancelStart = GetTickCount64();
+            DWORD passes = 0;
+            DWORD waited;
+            do
+            {
+                // The write belongs to the writer thread, so it is cancelled by handle and not by calling
+                // thread: CancelIo cancels only the caller's own I/O, which here is none (AUDIT-qrexec #11).
+                // Nothing to cancel is not an error: the writer is between two writes.
+                if (!CancelIoEx(client->WritePipe, NULL) && GetLastError() != ERROR_NOT_FOUND && passes == 0) // this will abort a blocking operation
+                    win_perror("CancelIo(write)");
+                passes++;
+                waited = WaitForSingleObject(client->WriterThread, 100);
+            } while (waited == WAIT_TIMEOUT);
 
-        // wait for the writer thread cleanup
-        if (WaitForSingleObject(client->WriterThread, 100) != WAIT_OBJECT_0)
-        {
-            LogWarning("[%lld] writer thread didn't terminate in time, killing it", ClientId);
-            // this may leak memory or do other nasty things but should never happen
-            TerminateThread(client->WriterThread, 0);
+            if (waited != WAIT_OBJECT_0)
+                win_perror("WaitForSingleObject(writer thread)");
+            else if (passes > 1)
+                LogInfo("[%lld] writer thread ended %llu ms after the cancel (%lu cancels)", ClientId, GetTickCount64() - cancelStart, passes);
         }
     }
     LogDebug("[%lld] (%p) closing write handles", ClientId, client);
@@ -993,17 +1012,24 @@ static void QpsDisconnectClientInternal(
         LogVerbose("[%lld] (%p) canceling read", ClientId, client);
         // The read belongs to the reader thread, so it is cancelled by handle and not by calling
         // thread (AUDIT-qrexec #11). Nothing to cancel is not an error: the reader is between two
-        // reads. A reader that starts a read after this cancel is still ended by the wait and the
-        // kill below, which stay.
-        if (!CancelIoEx(client->ReadPipe, NULL) && GetLastError() != ERROR_NOT_FOUND) // this will abort a blocking operation
-            win_perror("CancelIo(read)");
-
-        if (WaitForSingleObject(client->ReaderThread, 100) != WAIT_OBJECT_0)
+        // reads. Waited for until it ends, never killed, as the writer above: the reader tests
+        // Disconnecting before every read, and a read it starts after one cancel is cancelled by the
+        // next pass.
+        ULONGLONG cancelStart = GetTickCount64();
+        DWORD passes = 0;
+        DWORD waited;
+        do
         {
-            LogWarning("[%lld] reader thread didn't terminate in time, killing it", ClientId);
-            // this may leak memory or do other nasty things but should never happen
-            TerminateThread(client->ReaderThread, 0);
-        }
+            if (!CancelIoEx(client->ReadPipe, NULL) && GetLastError() != ERROR_NOT_FOUND && passes == 0) // this will abort a blocking operation
+                win_perror("CancelIo(read)");
+            passes++;
+            waited = WaitForSingleObject(client->ReaderThread, 100);
+        } while (waited == WAIT_TIMEOUT);
+
+        if (waited != WAIT_OBJECT_0)
+            win_perror("WaitForSingleObject(reader thread)");
+        else if (passes > 1)
+            LogInfo("[%lld] reader thread ended %llu ms after the cancel (%lu cancels)", ClientId, GetTickCount64() - cancelStart, passes);
     }
     LogDebug("[%lld] (%p) closing read handles", ClientId, client);
     CloseHandle(client->ReaderThread);
