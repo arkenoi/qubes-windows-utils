@@ -835,9 +835,11 @@ static void QpsDisconnectClientInternal(
             // at that instant, any of which would then stay held for the life of the process. It
             // fired once in all our captures, MEASURED 2026-11-29 (acceptance of build 4.3.47.1592,
             // win10-appvm, qubesdb-daemon): client 5's disconnect at 01:41:52.185, this warning at
-            // 53.212, the kill at 53.743, with no write in flight to cancel (no WriteFile or "write
-            // failed" line) - a writer that had simply not yet been given the CPU (the daemon is
-            // pinned to one) to see the flag it exits on. So the disconnect now waits until the
+            // 53.212, the kill at 53.743. No WriteFile or "write failed" line was logged, but a
+            // cancelled write reports through the same log lock, so whether one was in flight is
+            // NOT known; nor why the writer was slow - every module in the guest was silent from
+            // 52.19 to 53.79, starting at the user's logon, a stall whose cause is open. Whatever
+            // held it, a kill was the wrong answer to it. So the disconnect now waits until the
             // writer has ended, which it is certain to: Disconnecting is set above, the writer tests
             // it before every write, and the one write that can start after a cancel is cancelled
             // by the next pass. A slow writer only makes this caller wait, and says how long.
