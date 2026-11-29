@@ -220,9 +220,7 @@ void QpsDestroy(
     // its own small sign that this teardown had never been exercised under a live client.)
     // NO LOCK IS TAKEN TO SET THIS FLAG, deliberately. A TerminateThread call can orphan
     // &Server->Lock while this function runs - the caller's own on the accept thread after its
-    // 1000 ms wait. (QpsDisconnectClientInternal's own kills, "reader/writer thread didn't
-    // terminate in time, killing it", were replaced on 2026-11-29 by a wait for the worker to
-    // end, so they no longer can.) A lock taken here would then wait for ever, and a
+    // 1000 ms wait. A lock taken here would then wait for ever, and a
     // destroy that hangs at service stop is worse than the crash this patch removes. An
     // InterlockedExchange publishes the flag with a full barrier and cannot block; readers take it
     // with a single load and need nothing more.
@@ -830,19 +828,10 @@ static void QpsDisconnectClientInternal(
         if (WaitForSingleObject(client->WriterThread, Server->WriteTimeout) != WAIT_OBJECT_0)
         {
             LogWarning("[%lld] writer thread didn't terminate in time, canceling write", ClientId);
-            // A WORKER IS ENDED, NEVER KILLED. This used to wait 100 ms more and then TerminateThread
-            // the writer - a thread that may hold the heap lock, the client lock or the server lock
-            // at that instant, any of which would then stay held for the life of the process. It
-            // fired once in all our captures, MEASURED 2026-11-29 (acceptance of build 4.3.47.1592,
-            // win10-appvm, qubesdb-daemon): client 5's disconnect at 01:41:52.185, this warning at
-            // 53.212, the kill at 53.743. No WriteFile or "write failed" line was logged, but a
-            // cancelled write reports through the same log lock, so whether one was in flight is
-            // NOT known; nor why the writer was slow - every module in the guest was silent from
-            // 52.19 to 53.79, starting at the user's logon, a stall whose cause is open. Whatever
-            // held it, a kill was the wrong answer to it. So the disconnect now waits until the
-            // writer has ended, which it is certain to: Disconnecting is set above, the writer tests
-            // it before every write, and the one write that can start after a cancel is cancelled
-            // by the next pass. A slow writer only makes this caller wait, and says how long.
+            // The writer is waited for until it ends, never killed: a thread killed at an arbitrary
+            // point can leave the heap, client or server lock held for the life of the process. It
+            // always ends - Disconnecting is set above, the writer tests it before every write, and
+            // a write it starts after one cancel is cancelled by the next pass.
             ULONGLONG cancelStart = GetTickCount64();
             DWORD passes = 0;
             DWORD waited;
@@ -875,11 +864,9 @@ static void QpsDisconnectClientInternal(
         LogVerbose("[%lld] (%p) canceling read", ClientId, client);
         // The read belongs to the reader thread, so it is cancelled by handle and not by calling
         // thread (AUDIT-qrexec #11). Nothing to cancel is not an error: the reader is between two
-        // reads. ENDED, NEVER KILLED, as the writer above and for the same reason: the reader tests
+        // reads. Waited for until it ends, never killed, as the writer above: the reader tests
         // Disconnecting before every read, and a read it starts after one cancel is cancelled by the
-        // next pass. The old kill after 100 ms was only ever needed because the old CancelIo
-        // cancelled nothing; with the cancel by handle, the host's disconnects at service stop end
-        // a blocked reader without it (win10-reinstall, 4.3.47.1592, 01:28:14 on 2026-11-29).
+        // next pass.
         ULONGLONG cancelStart = GetTickCount64();
         DWORD passes = 0;
         DWORD waited;
