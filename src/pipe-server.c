@@ -1620,8 +1620,9 @@ void QpsEnableClientTokens(
     IN  PIPE_SERVER Server
     )
 {
-    if (Server)
-        Server->CaptureClientTokens = TRUE;
+    if (!Server || Server->Destroyed)
+        return;
+    Server->CaptureClientTokens = TRUE;
 }
 
 DWORD QpsGetClientToken(
@@ -1636,11 +1637,15 @@ DWORD QpsGetClientToken(
 
     *IsLocalSystem = FALSE;
     *Token = NULL;
-    if (!Server->CaptureClientTokens)
-        return ERROR_NOT_SUPPORTED;
+    // The funnel first: it is what answers a NULL or destroyed server, so Server-> is read only once it has.
     client = QpsGetClient(Server, ClientId);
     if (!client)
         return ERROR_NOT_CONNECTED;
+    if (!Server->CaptureClientTokens)
+    {
+        QpsReleaseClient(Server, client);
+        return ERROR_NOT_SUPPORTED;
+    }
 
     EnterCriticalSection(&client->Lock);
     status = client->TokenStatus;
