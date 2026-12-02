@@ -853,39 +853,79 @@ void LogFlush(void)
 // EVERY ERROR LINE ALSO GOES TO dom0. xencons_monitor serves the qube's Xen PV console as a message pipe
 // that only SYSTEM and Administrators can open, and writes a connection's bytes to the console; dom0
 // logs the console to /var/log/xen/console/guest-<vm>.log, outside the qube. The copy must never stall
-// the line it copies, and it runs under the log lock: one open attempt (a missing or busy pipe fails at
-// once), PIPE_NOWAIT so the one write returns at once and writes nothing if it does not fit, a line well
-// under the pipe's 1024-byte buffer, no flush, close. It logs nothing itself. A copy that does not go
-// through (no console yet, a user token, no room) is counted and the next one that does says how many.
+// the line it copies, and it runs under the log lock: each write is one open attempt (a missing or busy
+// pipe fails at once), PIPE_NOWAIT so it returns at once and writes nothing if it does not fit, a line
+// well under the pipe's 1024-byte buffer, no flush, close. It logs nothing itself.
+// A line the console does not take (no console yet - at boot it starts after our services - a busy pipe,
+// no room) waits in a queue of LOG_CONSOLE_PENDING and goes, oldest first, with the next line that does;
+// a line pushed out of a full queue is counted and the count is sent as its own line. A process about to
+// power the qube off calls LogConsoleDrain, which waits a bounded time for the console. A process on a user
+// token cannot open the pipe: its lines only queue.
 // Printable ASCII only, one line: dom0 terminals render this file.
 #define LOG_CONSOLE_PIPE L"\\\\.\\pipe\\ProtectedPrefix\\Administrators\\xencons\\default"
 #define LOG_CONSOLE_MAX 400
-static LONG g_ConsoleMissed = 0;
+#define LOG_CONSOLE_PENDING 8
+// All under g_Lock.
+static char g_ConsolePending[LOG_CONSOLE_PENDING][LOG_CONSOLE_MAX + 96];
+static size_t g_ConsolePendingSize[LOG_CONSOLE_PENDING];
+static ULONG g_ConsoleQueued = 0;
+static ULONG g_ConsoleSent = 0;
+static ULONG g_ConsoleLost = 0;
 
-static void LogToConsole(IN const char *prefix, IN size_t prefixSize, IN const char *message, IN size_t messageSize)
+static BOOL ConsoleWriteLine(IN const char *line, IN size_t size)
 {
-    char line[LOG_CONSOLE_MAX + 96];
-    size_t n = 0;
-    size_t i;
     DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
     DWORD written = 0;
-    LONG missed;
+    BOOL ok;
     HANDLE pipe = CreateFileW(LOG_CONSOLE_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
 
     if (pipe == INVALID_HANDLE_VALUE)
-    {
-        InterlockedIncrement(&g_ConsoleMissed);
-        return;
-    }
-    if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL))
-    {
-        CloseHandle(pipe);
-        InterlockedIncrement(&g_ConsoleMissed);
-        return;
-    }
+        return FALSE;
+    ok = SetNamedPipeHandleState(pipe, &mode, NULL, NULL)
+        && WriteFile(pipe, line, (DWORD)size, &written, NULL) && written == (DWORD)size;
+    CloseHandle(pipe);
+    return ok;
+}
 
-    missed = InterlockedExchange(&g_ConsoleMissed, 0);
-    // _TRUNCATE on both formats: sprintf_s on an overflow ends the process through the invalid-parameter handler
+// The queue oldest first, then one line counting what a full queue pushed out; stops at the first write that does
+// not go through. TRUE when nothing is left. Called with the lock held.
+static BOOL _ConsoleSendPendingUnlocked(void)
+{
+    char note[160];
+
+    while (g_ConsoleSent != g_ConsoleQueued)
+    {
+        ULONG slot = g_ConsoleSent % LOG_CONSOLE_PENDING;
+        if (!ConsoleWriteLine(g_ConsolePending[slot], g_ConsolePendingSize[slot]))
+            return FALSE;
+        g_ConsoleSent++;
+    }
+    if (g_ConsoleLost > 0)
+    {
+        // _TRUNCATE: sprintf_s on an overflow ends the process through the invalid-parameter handler
+        _snprintf_s(note, sizeof(note), _TRUNCATE, "\r\nQWT %S (%lu earlier error line(s) of this process not copied)\r\n",
+                    g_LogName[0] ? g_LogName : L"?", g_ConsoleLost);
+        if (!ConsoleWriteLine(note, strlen(note)))
+            return FALSE;
+        g_ConsoleLost = 0;
+    }
+    return TRUE;
+}
+
+static void LogToConsole(IN const char *prefix, IN size_t prefixSize, IN const char *message, IN size_t messageSize)
+{
+    char *line;
+    size_t n;
+    size_t i;
+    ULONG slot;
+
+    if (g_ConsoleQueued - g_ConsoleSent == LOG_CONSOLE_PENDING)
+    {
+        g_ConsoleSent++;
+        g_ConsoleLost++;
+    }
+    slot = g_ConsoleQueued % LOG_CONSOLE_PENDING;
+    line = g_ConsolePending[slot];
     _snprintf_s(line, 64, _TRUNCATE, "\r\nQWT %S ", g_LogName[0] ? g_LogName : L"?");
     n = strlen(line);
     for (i = 0; i < prefixSize + messageSize && n < LOG_CONSOLE_MAX; i++)
@@ -897,20 +937,29 @@ static void LogToConsole(IN const char *prefix, IN size_t prefixSize, IN const c
     }
     while (n > 0 && line[n - 1] == ' ')
         n--;
-    if (missed > 0)
-    {
-        _snprintf_s(line + n, sizeof(line) - n - 2, _TRUNCATE, " (%ld earlier error line(s) of this process not copied)", missed);
-        n += strlen(line + n);
-    }
-    if (n + 2 <= sizeof(line))
-    {
-        line[n++] = '\r';
-        line[n++] = '\n';
-    }
+    line[n++] = '\r';
+    line[n++] = '\n';
+    g_ConsolePendingSize[slot] = n;
+    g_ConsoleQueued++;
+    (void)_ConsoleSendPendingUnlocked();
+}
 
-    if (!WriteFile(pipe, line, (DWORD)n, &written, NULL) || written != (DWORD)n)
-        InterlockedExchangeAdd(&g_ConsoleMissed, missed + 1);
-    CloseHandle(pipe);
+void LogConsoleDrain(IN DWORD timeoutMs)
+{
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    BOOL empty;
+
+    if (!g_LoggerInitialized)
+        return;
+    for (;;)
+    {
+        EnterCriticalSection(&g_Lock);
+        empty = _ConsoleSendPendingUnlocked();
+        LeaveCriticalSection(&g_Lock);
+        if (empty || GetTickCount64() >= deadline)
+            return;
+        Sleep(100);
+    }
 }
 
 static void _LogFormatUnlocked(IN int level, IN BOOL raw, IN const char *functionName, IN const WCHAR *format, va_list args)

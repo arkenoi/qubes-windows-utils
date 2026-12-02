@@ -130,6 +130,13 @@ int LogGetLevel(void);
 WINDOWSUTILS_API
 BOOL LogAppEventFirstInBoot(IN DWORD eventId, IN const WCHAR *text, IN const WCHAR *detail OPTIONAL);
 
+// For a process about to power the qube off: every ERROR line is also copied to the qube's PV console, which dom0
+// logs outside the qube, and a line the console did not take yet (at boot it starts after our services) is queued.
+// This waits at most timeoutMs, retrying every 100 ms, for the console to take what is queued, then returns. It
+// returns at once when nothing is queued. Call it with no lock held, after the last ERROR line.
+WINDOWSUTILS_API
+void LogConsoleDrain(IN DWORD timeoutMs);
+
 // Enter the global logger lock (use with *raw macros).
 WINDOWSUTILS_API
 void LogLock();
