@@ -879,10 +879,9 @@ static BOOL ConsoleWriteLine(IN HANDLE pipe, IN const char *line, IN size_t size
     return WriteFile(pipe, line, (DWORD)size, &written, NULL) && written == (DWORD)size;
 }
 
-// The queue oldest first, then one line counting what a full queue pushed out, all over ONE connection: a second open
-// right after a write finds the pipe still busy (measured: one queued line per open), so a send that reopened per
-// line moved one line a call and a backlog never shrank. Stops at the first line that does not fit. TRUE when nothing
-// is left. Called with the lock held.
+// The queue oldest first, then one line counting what a full queue pushed out, all over ONE connection: a send that
+// reopened the pipe per line delivered one line a call (measured; the second open's error was not read), so a backlog
+// never shrank. Stops at the first line that does not fit. TRUE when nothing is left. Called with the lock held.
 static BOOL _ConsoleSendPendingUnlocked(void)
 {
     char note[160];
