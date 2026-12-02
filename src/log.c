@@ -963,6 +963,11 @@ static void _LogFormatUnlocked(IN int level, IN BOOL raw, IN const char *functio
     else if (g_BufferUtf8[bufferSize - 1] != '\n')
         addNewline = TRUE;
 
+    // before the file write: its failures leave through cleanup, and a qube whose own log cannot be written
+    // is the one whose errors dom0 most needs
+    if (level == LOG_LEVEL_ERROR && !raw)
+        LogToConsole(g_PrefixBufferUtf8, prefixBufferSize, g_BufferUtf8, bufferSize);
+
     if (g_LogfileHandle != INVALID_HANDLE_VALUE)
     {
         size_t lineSize = 0;
@@ -1079,9 +1084,6 @@ echo_raw:
             fwprintf(stderr, L"\n");
         }
     }
-
-    if (level == LOG_LEVEL_ERROR && !raw)
-        LogToConsole(g_PrefixBufferUtf8, prefixBufferSize, g_BufferUtf8, bufferSize);
 
 cleanup:
 
