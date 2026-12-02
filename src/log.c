@@ -850,6 +850,69 @@ void LogFlush(void)
     }
 }
 
+// EVERY ERROR LINE ALSO GOES TO dom0. xencons_monitor serves the qube's Xen PV console as a message pipe
+// that only SYSTEM and Administrators can open, and writes a connection's bytes to the console; dom0
+// logs the console to /var/log/xen/console/guest-<vm>.log, outside the qube. The copy must never stall
+// the line it copies, and it runs under the log lock: one open attempt (a missing or busy pipe fails at
+// once), PIPE_NOWAIT so the one write returns at once and writes nothing if it does not fit, a line well
+// under the pipe's 1024-byte buffer, no flush, close. It logs nothing itself. A copy that does not go
+// through (no console yet, a user token, no room) is counted and the next one that does says how many.
+// Printable ASCII only, one line: dom0 terminals render this file.
+#define LOG_CONSOLE_PIPE L"\\\\.\\pipe\\ProtectedPrefix\\Administrators\\xencons\\default"
+#define LOG_CONSOLE_MAX 400
+static LONG g_ConsoleMissed = 0;
+
+static void LogToConsole(IN const char *prefix, IN size_t prefixSize, IN const char *message, IN size_t messageSize)
+{
+    char line[LOG_CONSOLE_MAX + 96];
+    size_t n = 0;
+    size_t i;
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    DWORD written = 0;
+    LONG missed;
+    HANDLE pipe = CreateFileW(LOG_CONSOLE_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+
+    if (pipe == INVALID_HANDLE_VALUE)
+    {
+        InterlockedIncrement(&g_ConsoleMissed);
+        return;
+    }
+    if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL))
+    {
+        CloseHandle(pipe);
+        InterlockedIncrement(&g_ConsoleMissed);
+        return;
+    }
+
+    missed = InterlockedExchange(&g_ConsoleMissed, 0);
+    // _TRUNCATE on both formats: sprintf_s on an overflow ends the process through the invalid-parameter handler
+    _snprintf_s(line, 64, _TRUNCATE, "\r\nQWT %S ", g_LogName[0] ? g_LogName : L"?");
+    n = strlen(line);
+    for (i = 0; i < prefixSize + messageSize && n < LOG_CONSOLE_MAX; i++)
+    {
+        char c = i < prefixSize ? prefix[i] : message[i - prefixSize];
+        if (c == '\n' || c == '\r')
+            c = ' ';
+        line[n++] = (c >= 0x20 && c <= 0x7e) ? c : '?';
+    }
+    while (n > 0 && line[n - 1] == ' ')
+        n--;
+    if (missed > 0)
+    {
+        _snprintf_s(line + n, sizeof(line) - n - 2, _TRUNCATE, " (%ld earlier error line(s) of this process not copied)", missed);
+        n += strlen(line + n);
+    }
+    if (n + 2 <= sizeof(line))
+    {
+        line[n++] = '\r';
+        line[n++] = '\n';
+    }
+
+    if (!WriteFile(pipe, line, (DWORD)n, &written, NULL) || written != (DWORD)n)
+        InterlockedExchangeAdd(&g_ConsoleMissed, missed + 1);
+    CloseHandle(pipe);
+}
+
 static void _LogFormatUnlocked(IN int level, IN BOOL raw, IN const char *functionName, IN const WCHAR *format, va_list args)
 {
     size_t bufferSize = 0;
@@ -1016,6 +1079,9 @@ echo_raw:
             fwprintf(stderr, L"\n");
         }
     }
+
+    if (level == LOG_LEVEL_ERROR && !raw)
+        LogToConsole(g_PrefixBufferUtf8, prefixBufferSize, g_BufferUtf8, bufferSize);
 
 cleanup:
 
