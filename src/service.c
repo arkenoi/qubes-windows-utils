@@ -69,8 +69,19 @@ static void SvcSetState(
     // FailureActionsOnNonCrashFailures set (Qubes Windows Tools, docs/ADR-supervision.md 2). The
     // worker's codes are Win32 errors (win_perror2 status), so they are reported as such; anything else
     // is forwarded verbatim all the same - a wrong error text in event 7023 beats a silent exit 0.
-    g_Service->Status.dwWin32ExitCode = win32ExitCode;
-    g_Service->Status.dwServiceSpecificExitCode = 0;
+    // A code in the customer range (bit 29 set, bit 31 clear) is the service's OWN exit code, never a
+    // Win32 error, so it is reported as service-specific and the SCM writes a 7024 carrying it (the
+    // qrexec agent's QREXEC_SVC_EXIT_PIPE_RECOVERY). No Win32 error, HRESULT or NTSTATUS failure lies there.
+    if ((win32ExitCode & 0xA0000000UL) == 0x20000000UL)
+    {
+        g_Service->Status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+        g_Service->Status.dwServiceSpecificExitCode = win32ExitCode;
+    }
+    else
+    {
+        g_Service->Status.dwWin32ExitCode = win32ExitCode;
+        g_Service->Status.dwServiceSpecificExitCode = 0;
+    }
 
     if (SERVICE_RUNNING != state)
         g_Service->Status.dwControlsAccepted = 0;
