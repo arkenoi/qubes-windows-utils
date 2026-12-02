@@ -853,8 +853,8 @@ void LogFlush(void)
 // EVERY ERROR LINE ALSO GOES TO dom0. xencons_monitor serves the qube's Xen PV console as a message pipe
 // that only SYSTEM and Administrators can open, and writes a connection's bytes to the console; dom0
 // logs the console to /var/log/xen/console/guest-<vm>.log, outside the qube. The copy must never stall
-// the line it copies, and it runs under the log lock: each write is one open attempt (a missing or busy
-// pipe fails at once), PIPE_NOWAIT so it returns at once and writes nothing if it does not fit, a line
+// the line it copies, and it runs under the log lock: each send is one open attempt (a missing or busy
+// pipe fails at once), PIPE_NOWAIT so a write returns at once and writes nothing if it does not fit, lines
 // well under the pipe's 1024-byte buffer, no flush, close. It logs nothing itself.
 // A line the console does not take (no console yet - at boot it starts after our services - a busy pipe,
 // no room) waits in a queue of LOG_CONSOLE_PENDING and goes, oldest first, with the next line that does;
@@ -872,32 +872,36 @@ static ULONG g_ConsoleQueued = 0;
 static ULONG g_ConsoleSent = 0;
 static ULONG g_ConsoleLost = 0;
 
-static BOOL ConsoleWriteLine(IN const char *line, IN size_t size)
+static BOOL ConsoleWriteLine(IN HANDLE pipe, IN const char *line, IN size_t size)
 {
-    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
     DWORD written = 0;
-    BOOL ok;
-    HANDLE pipe = CreateFileW(LOG_CONSOLE_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
 
-    if (pipe == INVALID_HANDLE_VALUE)
-        return FALSE;
-    ok = SetNamedPipeHandleState(pipe, &mode, NULL, NULL)
-        && WriteFile(pipe, line, (DWORD)size, &written, NULL) && written == (DWORD)size;
-    CloseHandle(pipe);
-    return ok;
+    return WriteFile(pipe, line, (DWORD)size, &written, NULL) && written == (DWORD)size;
 }
 
-// The queue oldest first, then one line counting what a full queue pushed out; stops at the first write that does
-// not go through. TRUE when nothing is left. Called with the lock held.
+// The queue oldest first, then one line counting what a full queue pushed out, all over ONE connection: a second open
+// right after a write finds the pipe still busy (measured: one queued line per open), so a send that reopened per
+// line moved one line a call and a backlog never shrank. Stops at the first line that does not fit. TRUE when nothing
+// is left. Called with the lock held.
 static BOOL _ConsoleSendPendingUnlocked(void)
 {
     char note[160];
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    HANDLE pipe;
+    BOOL empty = FALSE;
 
+    if (g_ConsoleSent == g_ConsoleQueued && g_ConsoleLost == 0)
+        return TRUE;
+    pipe = CreateFileW(LOG_CONSOLE_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE)
+        return FALSE;
+    if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL))
+        goto done;
     while (g_ConsoleSent != g_ConsoleQueued)
     {
         ULONG slot = g_ConsoleSent % LOG_CONSOLE_PENDING;
-        if (!ConsoleWriteLine(g_ConsolePending[slot], g_ConsolePendingSize[slot]))
-            return FALSE;
+        if (!ConsoleWriteLine(pipe, g_ConsolePending[slot], g_ConsolePendingSize[slot]))
+            goto done;
         g_ConsoleSent++;
     }
     if (g_ConsoleLost > 0)
@@ -905,11 +909,14 @@ static BOOL _ConsoleSendPendingUnlocked(void)
         // _TRUNCATE: sprintf_s on an overflow ends the process through the invalid-parameter handler
         _snprintf_s(note, sizeof(note), _TRUNCATE, "\r\nQWT %S (%lu earlier error line(s) of this process not copied)\r\n",
                     g_LogName[0] ? g_LogName : L"?", g_ConsoleLost);
-        if (!ConsoleWriteLine(note, strlen(note)))
-            return FALSE;
+        if (!ConsoleWriteLine(pipe, note, strlen(note)))
+            goto done;
         g_ConsoleLost = 0;
     }
-    return TRUE;
+    empty = TRUE;
+done:
+    CloseHandle(pipe);
+    return empty;
 }
 
 static void LogToConsole(IN const char *prefix, IN size_t prefixSize, IN const char *message, IN size_t messageSize)
